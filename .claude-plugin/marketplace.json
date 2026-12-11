@@ -1,0 +1,5 @@
+{
+  "name": "usage-stats-marketplace",
+  "owner": { "name": "kittycat8126" },
+  "plugins": [{ "name": "usage-stats", "source": "./" }]
+}

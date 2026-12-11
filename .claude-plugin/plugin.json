@@ -1,0 +1,6 @@
+{
+  "name": "usage-stats",
+  "version": "0.1.0",
+  "description": "Shows a block of your Claude Code usage stats (sessions, messages, tokens, active days, peak hour, favorite model) in a pane on every new session.",
+  "types": "./types/index.d.ts"
+}

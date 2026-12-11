@@ -1,30 +1,43 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Stats, DayCount } from '../types'
+import type { Stats, DayCount, WeekColumn } from '../types'
 
 const PANE = 'usage-stats'
-const HEATMAP_DAYS = 70
+const NUM_WEEKS = 26
 const CHUNK = 3 * 1024 * 1024 // ponytail: fixed-byte chunks, not line-aligned; see processFile
+const CACHE_VERSION = 2
+const BOOK_TOKENS = 36_000 // ponytail: rough estimate for "The Old Man and the Sea", not measured
 
 const initialStats: Stats = {
   status: 'loading',
   sessionCount: 0,
   messageCount: 0,
   tokenCount: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
   activeDays: 0,
+  spanDays: 0,
   peakHour: '—',
   topModel: '—',
-  days: [],
+  mostActiveDate: '—',
+  maxDayCount: 0,
+  weeks: [],
   updatedAt: 0,
 }
 
-const stats = atom({ plugin: 'usage-stats', key: 'stats' } as const, initialStats)
+const stats = atom({ plugin: 'usage-stats', key: 'stats' } as const, initialStats, { shape: 'stats-2' })
 
 type Cache = {
+  version: number
   files: Record<string, number>
   messageCount: number
-  tokenCount: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
   dateCounts: Record<string, number>
   hourCounts: number[]
   modelCounts: Record<string, number>
@@ -32,9 +45,13 @@ type Cache = {
 
 function emptyCache(): Cache {
   return {
+    version: CACHE_VERSION,
     files: {},
     messageCount: 0,
-    tokenCount: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
     dateCounts: {},
     hourCounts: new Array(24).fill(0),
     modelCounts: {},
@@ -64,6 +81,11 @@ function fmtModel(id: string): string {
   while (parts.length && /^\d+$/.test(parts[parts.length - 1] ?? '')) nums.unshift(parts.pop()!)
   const name = parts.map(p => p.charAt(0).toUpperCase() + p.slice(1)).join(' ')
   return nums.length ? `${name} ${nums.join('.')}`.trim() : name
+}
+
+function fmtMonthDay(key: string): string {
+  const d = new Date(`${key}T00:00:00Z`)
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
 }
 
 async function listSessionFiles($: any): Promise<string[]> {
@@ -107,11 +129,10 @@ function applyLine(cache: Cache, line: string) {
     if (typeof model === 'string') cache.modelCounts[model] = (cache.modelCounts[model] ?? 0) + 1
     const usage = obj.message?.usage
     if (usage) {
-      cache.tokenCount +=
-        (usage.input_tokens ?? 0) +
-        (usage.output_tokens ?? 0) +
-        (usage.cache_creation_input_tokens ?? 0) +
-        (usage.cache_read_input_tokens ?? 0)
+      cache.inputTokens += usage.input_tokens ?? 0
+      cache.outputTokens += usage.output_tokens ?? 0
+      cache.cacheReadTokens += usage.cache_read_input_tokens ?? 0
+      cache.cacheWriteTokens += usage.cache_creation_input_tokens ?? 0
     }
   }
 }
@@ -141,20 +162,59 @@ async function processFile($: any, cache: Cache, path: string) {
   cache.files[path] = st.size
 }
 
+function buildWeeks(dateCounts: Record<string, number>): { weeks: WeekColumn[]; maxDayCount: number } {
+  const today = new Date()
+  today.setHours(0, 0, 0, 0)
+  const endSunday = new Date(today)
+  endSunday.setDate(today.getDate() - today.getDay())
+  const startSunday = new Date(endSunday)
+  startSunday.setDate(endSunday.getDate() - (NUM_WEEKS - 1) * 7)
+
+  let lastMonth = -1
+  let maxDayCount = 0
+  const weeks: WeekColumn[] = []
+  for (let w = 0; w < NUM_WEEKS; w++) {
+    const days: DayCount[] = []
+    let month: string | undefined
+    for (let d = 0; d < 7; d++) {
+      const day = new Date(startSunday)
+      day.setDate(startSunday.getDate() + w * 7 + d)
+      const key = day.toISOString().slice(0, 10)
+      const count = dateCounts[key] ?? 0
+      if (count > maxDayCount) maxDayCount = count
+      days.push({ date: key, count })
+      if (day.getDate() === 1 && day.getMonth() !== lastMonth) {
+        month = day.toLocaleDateString('en-US', { month: 'short' })
+        lastMonth = day.getMonth()
+      }
+    }
+    weeks.push({ month, days })
+  }
+  return { weeks, maxDayCount }
+}
+
 async function refresh($: any) {
-  const cache: Cache = (await $.store.get('cache')) ?? emptyCache()
+  const stored: Cache | undefined = await $.store.get('cache')
+  const cache: Cache = stored && stored.version === CACHE_VERSION ? stored : emptyCache()
   const files = await listSessionFiles($)
   for (const path of files) await processFile($, cache, path)
   await $.store.set('cache', cache)
 
-  const dateKeys = Object.keys(cache.dateCounts)
+  const dateKeys = Object.keys(cache.dateCounts).sort()
   const today = new Date()
-  const days: DayCount[] = []
-  for (let i = HEATMAP_DAYS - 1; i >= 0; i--) {
-    const d = new Date(today)
-    d.setDate(d.getDate() - i)
-    const key = d.toISOString().slice(0, 10)
-    days.push({ date: key, count: cache.dateCounts[key] ?? 0 })
+  let spanDays = 0
+  if (dateKeys.length > 0) {
+    const first = new Date(`${dateKeys[0]}T00:00:00Z`)
+    spanDays = Math.floor((today.getTime() - first.getTime()) / 86_400_000) + 1
+  }
+
+  let mostActiveDate = ''
+  let mostActiveCount = -1
+  for (const [k, c] of Object.entries(cache.dateCounts)) {
+    if (c > mostActiveCount) {
+      mostActiveDate = k
+      mostActiveCount = c
+    }
   }
 
   let peakHourIdx = 0
@@ -171,15 +231,25 @@ async function refresh($: any) {
     }
   }
 
+  const { weeks, maxDayCount } = buildWeeks(cache.dateCounts)
+  const tokenCount = cache.inputTokens + cache.outputTokens + cache.cacheReadTokens + cache.cacheWriteTokens
+
   await update($, stats, () => ({
     status: 'ready',
     sessionCount: Object.keys(cache.files).length,
     messageCount: cache.messageCount,
-    tokenCount: cache.tokenCount,
+    tokenCount,
+    inputTokens: cache.inputTokens,
+    outputTokens: cache.outputTokens,
+    cacheReadTokens: cache.cacheReadTokens,
+    cacheWriteTokens: cache.cacheWriteTokens,
     activeDays: dateKeys.length,
+    spanDays,
     peakHour: fmtHour(peakHourIdx),
     topModel: topModel ? fmtModel(topModel) : '—',
-    days,
+    mostActiveDate: mostActiveDate ? fmtMonthDay(mostActiveDate) : '—',
+    maxDayCount,
+    weeks,
     updatedAt: Date.now(),
   }))
 }
@@ -187,18 +257,18 @@ async function refresh($: any) {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'usage-stats', description: 'Show your Claude Code usage stats' })
-    void $.ui.open({ id: PANE, title: 'Usage stats' })
+    void $.ui.open({ id: PANE, title: 'Stats' })
     void refresh($)
 
     return next(e)
   })
 
   on('command.run', { command: 'usage-stats' }, async $ => {
-    await $.ui.open({ id: PANE, title: 'Usage stats' })
+    await $.ui.open({ id: PANE, title: 'Stats' })
     void refresh($)
 
-    return { text: 'Usage stats pane opened.' }
-  }).catch(() => ({ text: 'Could not open the usage stats pane.' }))
+    return { text: 'Stats pane opened.' }
+  }).catch(() => ({ text: 'Could not open the stats pane.' }))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
@@ -207,37 +277,79 @@ export const register: Register = on => {
     if (s.status === 'loading') {
       return (
         <Box flexDirection="column">
+          <Text bold>Stats</Text>
           <Text dimColor>Scanning your Claude Code history…</Text>
         </Box>
       )
     }
 
-    const tile = (label: string, value: string) => (
-      <Box flexDirection="column" width={18}>
+    const shades = ['#2a2a2a', '#1f3a52', '#2b5a82', '#3f82b8', '#5fb0ea']
+    const levelOf = (count: number) =>
+      count === 0 ? 0 : Math.min(4, Math.ceil((count / Math.max(1, s.maxDayCount)) * 4))
+
+    const row = (label: string, value: string) => (
+      <Box flexDirection="row" justifyContent="space-between" width={34}>
         <Text dimColor>{label}</Text>
         <Text bold>{value}</Text>
       </Box>
     )
 
-    const maxCount = Math.max(1, ...s.days.map(d => d.count))
-    const shades = ['#2a2a2a', '#1f3a52', '#2b5a82', '#3f82b8', '#5fb0ea']
+    const bookRatio = Math.round((s.inputTokens + s.outputTokens) / BOOK_TOKENS)
 
     return (
       <Box flexDirection="column">
-        <Box flexDirection="row" flexWrap="wrap">
-          {tile('Sessions', fmtInt(s.sessionCount))}
-          {tile('Messages', fmtInt(s.messageCount))}
-          {tile('Total tokens', fmtTokens(s.tokenCount))}
-          {tile('Active days', fmtInt(s.activeDays))}
-          {tile('Peak hour', s.peakHour)}
-          {tile('Favorite model', s.topModel)}
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text bold>Stats</Text>
         </Box>
+        <Box flexDirection="row" justifyContent="space-between" marginTop={1}>
+          <Text dimColor>Overview ⌄</Text>
+          <Text dimColor>All time ⌄</Text>
+        </Box>
+        <Text dimColor>Counts sessions saved on this computer, not cloud sessions.</Text>
+
         <Box flexDirection="row" marginTop={1}>
-          {s.days.map(d => {
-            const level = d.count === 0 ? 0 : Math.min(4, Math.ceil((d.count / maxCount) * 4))
-            return <Box key={d.date} width={1} height={1} backgroundColor={shades[level]} />
-          })}
+          {s.weeks.map(week => (
+            <Box key={week.days[0]?.date} flexDirection="column" marginRight={1}>
+              <Text dimColor>{week.month ?? ' '}</Text>
+              {week.days.map(d => (
+                <Box key={d.date} width={2} height={1} marginBottom={1} backgroundColor={shades[levelOf(d.count)]} />
+              ))}
+            </Box>
+          ))}
         </Box>
+
+        <Box flexDirection="row">
+          <Text dimColor>0 </Text>
+          {shades.map(c => (
+            <Box key={c} width={2} height={1} marginRight={1} backgroundColor={c} />
+          ))}
+          <Text dimColor> {fmtInt(s.maxDayCount)}</Text>
+        </Box>
+
+        <Box flexDirection="row" marginTop={1}>
+          <Box flexDirection="column" marginRight={2}>
+            {row('Favorite model', s.topModel)}
+            {row('Sessions', fmtInt(s.sessionCount))}
+            {row('Most active day', s.mostActiveDate)}
+          </Box>
+          <Box flexDirection="column">
+            {row('Total tokens', fmtTokens(s.tokenCount))}
+            {row('Active days', `${fmtInt(s.activeDays)}/${fmtInt(s.spanDays)}`)}
+          </Box>
+        </Box>
+
+        <Text bold>{'\n'}Tokens</Text>
+        {row('Input', fmtTokens(s.inputTokens))}
+        {row('Output', fmtTokens(s.outputTokens))}
+        {row('Cache read', fmtTokens(s.cacheReadTokens))}
+        {row('Cache write', fmtTokens(s.cacheWriteTokens))}
+        {row('Total', fmtTokens(s.tokenCount))}
+
+        {bookRatio >= 1 && (
+          <Text dimColor>
+            {'\n'}Your input and output are ~{fmtInt(bookRatio)}× the tokens in The Old Man and the Sea.
+          </Text>
+        )}
       </Box>
     )
   })
